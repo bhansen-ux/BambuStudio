@@ -74,6 +74,7 @@ using namespace std::literals::string_view_literals;
 #include <assert.h>
 #include <libslic3r/GCode/Smoothing.hpp>
 #include <libslic3r/GCode/CoolingBuffer.hpp>
+#include <libslic3r/GCode/LayerTimeSmoothing.hpp>
 
 namespace Slic3r {
 
@@ -3853,6 +3854,28 @@ void GCode::set_extrude_acceleration(bool is_first_layer)
     }
 }
 
+// Layer time smoothing: compute smoothed target times for the buffered layers and slow down the layers
+// that are faster than their target. Runs between the cooling pass and the G-code write pass.
+template<class LayerResultT>
+static void apply_layer_time_smoothing(std::vector<LayerResultT>                         &layers,
+                                       std::vector<std::vector<PerExtruderAdjustments>> &layers_extruder_adjustments,
+                                       const CoolingBuffer                              &cooling_processor,
+                                       int                                               smoothing_layers)
+{
+    if (smoothing_layers < 2 || layers.size() < 3)
+        return;
+    std::vector<float> layer_times(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i)
+        layer_times[i] = layers[i].layer_time;
+    // Keep the first layer out: it is printed with the initial layer speeds and would slow down everything above it.
+    const std::vector<float> targets = smooth_layer_time_targets(layer_times, smoothing_layers, 1);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i < range.end(); ++i)
+            if (targets[i] > layer_times[i] * 1.001f + EPSILON)
+                layers[i].layer_time = cooling_processor.stretch_layer_to_time(layers_extruder_adjustments[layers[i].gcode_store_pos], targets[i]);
+    });
+}
+
 // Process all layers of all objects (non-sequential mode) with a parallel pipeline:
 // Generate G-code, run the filters (vase mode, cooling buffer), run the G-code analyser
 // and export G-code into file.
@@ -3950,19 +3973,23 @@ void GCode::process_layers(
 
     std::vector<GCode::LayerResult> gcode_res;
 
-    // BBS: apply new feedrate of outwall and recalculate layer time
+    // Replay the buffered layers into the write pass. The layer times have already been
+    // recalculated (z smoothing) and / or stretched (layer time smoothing) at this point.
     int layer_idx = 0;
-     const auto calculate_layer_time= tbb::make_filter<void, GCode::LayerResult>(slic3r_tbb_filtermode::serial_in_order, [&layer_idx, &smooth_calculator, &layers_extruder_adjustments, &gcode_res](tbb::flow_control& fc) -> GCode::LayerResult {
-         if(layer_idx == gcode_res.size()){
+    const auto emit_buffered_layer = tbb::make_filter<void, GCode::LayerResult>(slic3r_tbb_filtermode::serial_in_order, [&layer_idx, &gcode_res](tbb::flow_control& fc) -> GCode::LayerResult {
+        if (layer_idx == gcode_res.size()) {
             fc.stop();
-            return{};
-        }else{
-             if (layer_idx > 0){
-                gcode_res[layer_idx].layer_time = smooth_calculator.recaculate_layer_time(layer_idx, layers_extruder_adjustments[gcode_res[layer_idx].gcode_store_pos]);
-             }
-             return gcode_res[layer_idx++];
+            return {};
+        } else {
+            return std::move(gcode_res[layer_idx++]);
         }
-        });
+    });
+
+    // Buffer-only sink for the first pass, used when layer time smoothing is enabled without z smoothing.
+    const auto store_layer = tbb::make_filter<GCode::LayerResult, void>(slic3r_tbb_filtermode::serial_in_order,
+    [&layers_results](GCode::LayerResult in) {
+        layers_results[in.gcode_store_pos] = std::move(in);
+    });
 
 
     const auto output = tbb::make_filter<std::string, void>(slic3r_tbb_filtermode::serial_in_order,
@@ -3970,28 +3997,41 @@ void GCode::process_layers(
 
     // BBS: apply cooling
     // The pipeline elements are joined using const references, thus no copying is performed.
+    const bool z_smoothing          = m_config.z_direction_outwall_speed_continuous.value;
+    const bool layer_time_smoothing = m_config.layer_time_smoothing.value;
     if (m_spiral_vase)
         tbb::parallel_pipeline(12, generator & spiral_mode & parsing & cooling & write_gocde & output);
-    else if (!m_config.z_direction_outwall_speed_continuous)
+    else if (!z_smoothing && !layer_time_smoothing)
         tbb::parallel_pipeline(12, generator & parsing & cooling & write_gocde & output);
     else {
-        tbb::parallel_pipeline(12, generator & parsing & cooling & build_node);
-        std::string message;
-        message = _L("Smoothing z direction speed");
-        m_print->set_status(85, message);
+        // Both smoothing modes need to see all layers before any of them is written: buffer them.
+        if (z_smoothing)
+            tbb::parallel_pipeline(12, generator & parsing & cooling & build_node);
+        else
+            tbb::parallel_pipeline(12, generator & parsing & cooling & store_layer);
         //append data
-        for (const LayerResult &res : layers_results) {
+        for (LayerResult &res : layers_results) {
             //remove empty gcode layer caused by support independent layers
             if (res.cooling_buffer_flush) {
-                smooth_calculator.append_data(layers_wall_collection[res.gcode_store_pos]);
+                if (z_smoothing)
+                    smooth_calculator.append_data(layers_wall_collection[res.gcode_store_pos]);
                 gcode_res.push_back(std::move(res));
             }
         }
 
-        smooth_calculator.smooth_layer_speed();
-        message = _L("Exporting G-code");
-        m_print->set_status(90, message);
-        tbb::parallel_pipeline(12, calculate_layer_time & write_gocde & output);
+        if (z_smoothing) {
+            m_print->set_status(85, _L("Smoothing z direction speed"));
+            smooth_calculator.smooth_layer_speed();
+            // BBS: apply new feedrate of outwall and recalculate layer time
+            for (size_t i = 1; i < gcode_res.size(); ++i)
+                gcode_res[i].layer_time = smooth_calculator.recaculate_layer_time(int(i), layers_extruder_adjustments[gcode_res[i].gcode_store_pos]);
+        }
+        if (layer_time_smoothing) {
+            m_print->set_status(87, _L("Smoothing layer time"));
+            apply_layer_time_smoothing(gcode_res, layers_extruder_adjustments, cooling_processor, m_config.layer_time_smoothing_layers.value);
+        }
+        m_print->set_status(90, _L("Exporting G-code"));
+        tbb::parallel_pipeline(12, emit_buffered_layer & write_gocde & output);
     }
 
 }
@@ -4092,20 +4132,23 @@ void GCode::process_layers(
 
     std::vector<GCode::LayerResult> gcode_res;
 
-     // BBS: apply new feedrate of outwall and recalculate layer time
-     int layer_idx = 0;
-     //restart pipeline
-     const auto calculate_layer_time = tbb::make_filter<void, GCode::LayerResult>(slic3r_tbb_filtermode::serial_in_order, [&layer_idx, &gcode_res, &smooth_calculator, &layers_extruder_adjustments](tbb::flow_control& fc) -> GCode::LayerResult {
-         if(layer_idx == gcode_res.size()){
+    // Replay the buffered layers into the write pass. The layer times have already been
+    // recalculated (z smoothing) and / or stretched (layer time smoothing) at this point.
+    int layer_idx = 0;
+    const auto emit_buffered_layer = tbb::make_filter<void, GCode::LayerResult>(slic3r_tbb_filtermode::serial_in_order, [&layer_idx, &gcode_res](tbb::flow_control& fc) -> GCode::LayerResult {
+        if (layer_idx == gcode_res.size()) {
             fc.stop();
-            return{};
-        }else{
-             if (layer_idx > 0) {
-                gcode_res[layer_idx].layer_time = smooth_calculator.recaculate_layer_time(layer_idx, layers_extruder_adjustments[gcode_res[layer_idx].gcode_store_pos]);
-             }
-             return gcode_res[layer_idx++];
+            return {};
+        } else {
+            return std::move(gcode_res[layer_idx++]);
         }
-        });
+    });
+
+    // Buffer-only sink for the first pass, used when layer time smoothing is enabled without z smoothing.
+    const auto store_layer = tbb::make_filter<GCode::LayerResult, void>(slic3r_tbb_filtermode::serial_in_order,
+    [&layers_results](GCode::LayerResult in) {
+        layers_results[in.gcode_store_pos] = std::move(in);
+    });
 
 
     const auto output = tbb::make_filter<std::string, void>(slic3r_tbb_filtermode::serial_in_order,
@@ -4113,26 +4156,39 @@ void GCode::process_layers(
 
     // BBS: apply cooling
     // The pipeline elements are joined using const references, thus no copying is performed.
+    const bool z_smoothing          = m_config.z_direction_outwall_speed_continuous.value;
+    const bool layer_time_smoothing = m_config.layer_time_smoothing.value;
     if (m_spiral_vase)
         tbb::parallel_pipeline(12, generator & spiral_mode & parsing & cooling & write_gocde & output);
-    else if (!m_config.z_direction_outwall_speed_continuous)
+    else if (!z_smoothing && !layer_time_smoothing)
         tbb::parallel_pipeline(12, generator & parsing & cooling & write_gocde & output);
     else {
-        tbb::parallel_pipeline(12, generator & parsing & cooling & build_node);
         // step 4.2: smoothing
-        // break pipeline and do z smoothing
+        // break pipeline: both smoothing modes need to see all layers of this object before writing.
+        if (z_smoothing)
+            tbb::parallel_pipeline(12, generator & parsing & cooling & build_node);
+        else
+            tbb::parallel_pipeline(12, generator & parsing & cooling & store_layer);
         // append data
-        for (const LayerResult &res : layers_results) {
+        for (LayerResult &res : layers_results) {
             // remove empty gcode layer caused by support independent layers
             if (res.cooling_buffer_flush) {
-                smooth_calculator.append_data(layers_wall_collection[res.gcode_store_pos]);
-                gcode_res.push_back(res);
+                if (z_smoothing)
+                    smooth_calculator.append_data(layers_wall_collection[res.gcode_store_pos]);
+                gcode_res.push_back(std::move(res));
             }
         }
 
-        smooth_calculator.smooth_layer_speed();
+        if (z_smoothing) {
+            smooth_calculator.smooth_layer_speed();
+            // BBS: apply new feedrate of outwall and recalculate layer time
+            for (size_t i = 1; i < gcode_res.size(); ++i)
+                gcode_res[i].layer_time = smooth_calculator.recaculate_layer_time(int(i), layers_extruder_adjustments[gcode_res[i].gcode_store_pos]);
+        }
+        if (layer_time_smoothing)
+            apply_layer_time_smoothing(gcode_res, layers_extruder_adjustments, cooling_processor, m_config.layer_time_smoothing_layers.value);
 
-        tbb::parallel_pipeline(12, calculate_layer_time & write_gocde & output);
+        tbb::parallel_pipeline(12, emit_buffered_layer & write_gocde & output);
     }
 }
 

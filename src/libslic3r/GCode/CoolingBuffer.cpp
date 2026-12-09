@@ -348,4 +348,80 @@ float CoolingBuffer::calculate_layer_slowdown(std::vector<PerExtruderAdjustments
 
     return elapsed_time_total0;
 }
+
+// Layer time smoothing: stretch a layer, which has already been processed by calculate_layer_slowdown(),
+// to reach target_layer_time. Unlike calculate_layer_slowdown(), this is applied regardless of the
+// "slow down for layer cooling" filament setting, as the user explicitly asked for the smoothing.
+float CoolingBuffer::stretch_layer_to_time(std::vector<PerExtruderAdjustments> &per_extruder_adjustments, float target_layer_time) const
+{
+    float total = 0.f;
+    for (const PerExtruderAdjustments &adj : per_extruder_adjustments)
+        total += adj.elapsed_time_total();
+    if (total >= target_layer_time)
+        return total;
+
+    std::vector<PerExtruderAdjustments *> uniform;
+    std::vector<PerExtruderAdjustments *> consistent;
+    for (PerExtruderAdjustments &adj : per_extruder_adjustments) {
+        if (adj.lines.empty())
+            continue;
+        if (adj.cooling_slowdown_logic == cslConsistentSurface && !adj.cooling_slow_down_enabled) {
+            // calculate_layer_slowdown() only prepares the adjustable / non-adjustable split
+            // for extruders with cooling slowdown enabled. Do it here for the others.
+            for (CoolingLine &line : adj.lines)
+                if (line.type & CoolingLine::TYPE_ADJUSTABLE) {
+                    line.adjustable_length   = line.length;
+                    line.adjustable_time     = line.time;
+                    line.adjustable_time_max = line.time_max;
+                }
+            adj.create_non_adjustable_segments(adj.cooling_perimeter_transition_distance);
+        }
+        // Lines may have been slowed down already by the cooling logic: re-sort by the current feedrate
+        // and recount the lines, which still have room for a slowdown.
+        adj.sort_lines_by_decreasing_feedrate();
+        if (adj.n_lines_adjustable == 0)
+            continue;
+        (adj.cooling_slowdown_logic == cslConsistentSurface ? consistent : uniform).emplace_back(&adj);
+    }
+    if (uniform.empty() && consistent.empty())
+        return total;
+
+    float remaining = target_layer_time - total;
+
+    // 1) ConsistentSurface filaments: slow down the non-visible features first.
+    if (!consistent.empty())
+        remaining = extruder_range_slow_down_consistent_surface(consistent.begin(), consistent.end(), remaining, AdjustableFeatureType::None);
+
+    // 2) Uniform filaments: equalize the feedrates from the fastest moves down, as the regular cooling logic does.
+    if (remaining > 0.f && !uniform.empty()) {
+        float capacity = 0.f;
+        for (const PerExtruderAdjustments *adj : uniform) {
+            float max_time = adj->maximum_time_after_slowdown(true);
+            if (max_time == FLT_MAX) {
+                capacity = FLT_MAX;
+                break;
+            }
+            capacity += max_time - adj->elapsed_time_total();
+        }
+        if (capacity <= remaining) {
+            // Cannot reach the target: slow down as much as the minimum print speed allows.
+            for (PerExtruderAdjustments *adj : uniform)
+                adj->slowdown_to_minimum_feedrate(true);
+            remaining -= capacity;
+        } else {
+            extruder_range_slow_down_non_proportional(uniform.begin(), uniform.end(), remaining);
+            remaining = 0.f;
+        }
+    }
+
+    // 3) ConsistentSurface filaments: if still needed, allow slowing down the outer and first inner walls.
+    if (remaining > 0.f && !consistent.empty())
+        extruder_range_slow_down_consistent_surface(consistent.begin(), consistent.end(), remaining,
+                                                    AdjustableFeatureType::ExternalPerimeters | AdjustableFeatureType::FirstInternalPerimeters);
+
+    total = 0.f;
+    for (const PerExtruderAdjustments &adj : per_extruder_adjustments)
+        total += adj.elapsed_time_total();
+    return total;
+}
 }

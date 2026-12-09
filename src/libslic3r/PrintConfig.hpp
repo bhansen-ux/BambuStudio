@@ -1612,6 +1612,8 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionInts,               optional_cooling_fan_speed))
     ((ConfigOptionBool,               reduce_crossing_wall))
     ((ConfigOptionBool,               z_direction_outwall_speed_continuous))
+    ((ConfigOptionBool,               layer_time_smoothing))
+    ((ConfigOptionInt,                layer_time_smoothing_layers))
     ((ConfigOptionFloatOrPercent,     max_travel_detour_distance))
     ((ConfigOptionBool,               avoid_crossing_wall_includes_support))
     ((ConfigOptionPoints,             printable_area))

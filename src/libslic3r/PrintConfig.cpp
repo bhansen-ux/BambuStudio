@@ -1946,6 +1946,29 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    def = this->add("layer_time_smoothing", coBool);
+    def->label = L("Layer time smoothing");
+    def->category = L("Others");
+    def->tooltip = L("Prevent large jumps in layer time between neighbouring layers. "
+                     "When a layer is much faster than a nearby layer, its print speed is reduced so that the layer time "
+                     "changes gradually over several layers instead of all at once. "
+                     "Layers are only ever slowed down (never sped up), never below the filament's \"Min print speed\", "
+                     "and outer walls are not slowed if \"Don't slow down outer walls\" is set for the filament. "
+                     "Print time will increase. This does not work in spiral vase mode.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("layer_time_smoothing_layers", coInt);
+    def->label = L("Smoothing layers");
+    def->category = L("Others");
+    def->tooltip = L("Number of layers over which a change in layer time is spread. "
+                     "A larger value gives a gentler gradient but slows down more layers.");
+    def->sidetext = L("layers");
+    def->min = 2;
+    def->max = 1000;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(10));
+
     def = this->add("max_travel_detour_distance", coFloatOrPercent);
     def->label = L("Avoid crossing wall - Max detour length");
     def->category = L("Quality");
