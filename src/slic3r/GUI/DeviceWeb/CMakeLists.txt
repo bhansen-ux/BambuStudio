@@ -96,7 +96,12 @@ function(prepare_node_env)
         endif()
 
         message(STATUS "Extracting Node.js...")
-        if(WIN32)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.18)
+            # CMake's built-in extractor works on every platform and does not depend on
+            # PowerShell's Expand-Archive, which can silently extract nothing on CI runners.
+            file(ARCHIVE_EXTRACT INPUT "${NODE_CACHE_DIR}/${NODE_ARCHIVE_NAME}" DESTINATION "${NODE_CACHE_DIR}")
+            set(extract_result 0)
+        elseif(WIN32)
             execute_process(
                 COMMAND powershell -NoProfile -Command
                         "Expand-Archive -Path '${NODE_CACHE_DIR}/${NODE_ARCHIVE_NAME}' -DestinationPath '${NODE_CACHE_DIR}' -Force"
@@ -123,7 +128,10 @@ function(prepare_node_env)
         file(REMOVE "${NODE_CACHE_DIR}/${NODE_ARCHIVE_NAME}")
 
         if(NOT EXISTS "${NODE_EXECUTABLE}")
-            message(FATAL_ERROR "Node.js extraction finished but executable not found: ${NODE_EXECUTABLE}")
+            file(GLOB _node_cache_entries LIST_DIRECTORIES true "${NODE_CACHE_DIR}/*")
+            message(FATAL_ERROR "Node.js extraction finished but executable not found: ${NODE_EXECUTABLE}\n"
+                                "Contents of ${NODE_CACHE_DIR}: ${_node_cache_entries}\n"
+                                "Extractor output: ${extract_output} ${extract_error}")
         endif()
 
         message(STATUS "Node.js extracted to: ${NODE_EXECUTABLE}")
