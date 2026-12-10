@@ -3865,10 +3865,17 @@ static void apply_layer_time_smoothing(std::vector<LayerResultT>                
     if (smoothing_layers < 2 || layers.size() < 3)
         return;
     std::vector<float> layer_times(layers.size());
-    for (size_t i = 0; i < layers.size(); ++i)
-        layer_times[i] = layers[i].layer_time;
-    // Keep the first layer out: it is printed with the initial layer speeds and would slow down everything above it.
-    const std::vector<float> targets = smooth_layer_time_targets(layer_times, smoothing_layers, 1);
+    std::vector<float> max_layer_times(layers.size());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i < range.end(); ++i) {
+            layer_times[i]     = layers[i].layer_time;
+            max_layer_times[i] = cooling_processor.max_stretched_layer_time(layers_extruder_adjustments[layers[i].gcode_store_pos]);
+        }
+    });
+    // Constraint aware targets: never ask a layer for more time than it can reach, and choose the smoothest profile
+    // the layers can actually achieve. Keep the first layer out: it is printed with the initial layer speeds and
+    // would slow down everything above it.
+    const std::vector<float> targets = smooth_layer_time_targets_constrained(layer_times, max_layer_times, smoothing_layers, 1);
     tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()), [&](const tbb::blocked_range<size_t> &range) {
         for (size_t i = range.begin(); i < range.end(); ++i)
             if (targets[i] > layer_times[i] * 1.001f + EPSILON)

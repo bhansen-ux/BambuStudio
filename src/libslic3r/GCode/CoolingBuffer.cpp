@@ -349,6 +349,18 @@ float CoolingBuffer::calculate_layer_slowdown(std::vector<PerExtruderAdjustments
     return elapsed_time_total0;
 }
 
+float CoolingBuffer::max_stretched_layer_time(const std::vector<PerExtruderAdjustments> &per_extruder_adjustments) const
+{
+    float total = 0.f;
+    for (const PerExtruderAdjustments &adj : per_extruder_adjustments) {
+        const float t = adj.maximum_time_after_slowdown(true);
+        if (t == FLT_MAX)
+            return FLT_MAX;
+        total += t;
+    }
+    return total;
+}
+
 // Layer time smoothing: stretch a layer, which has already been processed by calculate_layer_slowdown(),
 // to reach target_layer_time. Unlike calculate_layer_slowdown(), this is applied regardless of the
 // "slow down for layer cooling" filament setting, as the user explicitly asked for the smoothing.

@@ -17,6 +17,9 @@ public:
     // excluded from slowdown (e.g. outer walls with "Don't slow down outer walls").
     // Returns the resulting total layer time.
     float stretch_layer_to_time(std::vector<PerExtruderAdjustments> &per_extruder_adjustments, float target_layer_time) const;
+    // Layer time smoothing: the longest time the layer can reach with stretch_layer_to_time(), i.e. with every line that
+    // may be slowed down printed at the filament's minimum print speed. FLT_MAX if a filament has no minimum speed.
+    float max_stretched_layer_time(const std::vector<PerExtruderAdjustments> &per_extruder_adjustments) const;
 
 private:
     // Old logic: proportional.
