@@ -1,0 +1,28 @@
+name: Build Windows (feature branch)
+
+# Windows-only build for the layer time smoothing feature branch.
+# Reuses Bambu's own reusable workflows (build_check_cache -> build_deps -> build_bambu),
+# so the Windows build is identical to upstream's "Build all" windows-latest job, but:
+#   - only the x64 Windows target is built (no Linux / macOS / ARM jobs),
+#   - it starts automatically on every push to the feature branch,
+#   - only the Windows dependency cache is stored, so it is less likely to be evicted.
+# The first run builds the dependencies (slow); later runs reuse the cache as long as
+# nothing under deps/ changes. Output: artifact "BambuStudio_Windows_<version>_portable".
+
+on:
+  push:
+    branches:
+      - feature/layer-time-smoothing
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build_windows:
+    name: Build Windows x64
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+    secrets: inherit
