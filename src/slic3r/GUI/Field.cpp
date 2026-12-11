@@ -1113,8 +1113,11 @@ void SpinCtrl::BUILD() {
 #endif
 #else
             // update value for the control only if it was changed in respect to the Min/max values;
-            // an out-of-range listener needs the typed text, so it is clamped on commit instead
-            if (tmp_value != (int)value && !m_on_out_of_range) {
+            // an out-of-range listener needs the typed text, so it is clamped on commit instead.
+            // A non-negative value below the minimum may only be the start of a valid number (typing "15" with a
+            // minimum of 2 passes through "1"), so it is left as typed and clamped on commit (Enter / focus loss).
+            const bool may_still_become_valid = value >= 0 && value < m_opt.min;
+            if (tmp_value != (int)value && !m_on_out_of_range && !may_still_become_valid) {
                 temp->SetValue(tmp_value);
                 temp->GetTextCtrl()->SetInsertionPointEnd();
             }
