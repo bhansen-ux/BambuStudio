@@ -2,6 +2,7 @@
 #define slic3r_LayerTimeSmoothing_hpp_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <vector>
@@ -112,6 +113,135 @@ inline std::vector<float> taut_string(const std::vector<float> &lo, const std::v
     return out;
 }
 
+// Round the corners ("fillets") of a profile s inside the windows [lo[i], hi[i]], keeping s[0] and s[n-1].
+//
+// Solves   minimize  sum (f[i-1] - 2 f[i] + f[i+1])^2  +  gamma * sum (f[i] - s[i])^2
+//          subject to lo <= f <= hi  and  |f[i+1] - f[i]| <= step_limit[i]
+// with gamma = 1 / fillet_layers^4 (a constrained Whittaker smoother): straight parts of s stay where they are and
+// corners are rounded over roughly fillet_layers layers on each side, as far as the constraints allow.
+//
+// Two rules keep the rounding from working against the smoothing:
+// - Forced jumps are left alone. A jump is forced when the layer before it is already at the bound that makes the
+//   jump smallest and so is the layer after it (e.g. a slow layer back at its own time followed by a layer already
+//   slowed down as far as it can go). Both layers are pinned and no curvature is measured across the jump.
+// - No step may become steeper than the steepest step of s within step_reach layers (forced jumps excluded),
+//   so a corner is only rounded where that does not create a new, bigger jump next to it.
+//
+// The pentadiagonal system is factored once (banded LDL^T); the constraints are handled by ADMM, which converges
+// for any input. fillet_layers <= 0 or fewer than 4 values returns s unchanged.
+inline std::vector<float> fillet_profile(const std::vector<float> &lo, const std::vector<float> &hi, const std::vector<float> &s,
+                                         double fillet_layers, int step_reach = 3, int max_iterations = 20000, double tolerance = 1e-3)
+{
+    const size_t n = s.size();
+    if (fillet_layers <= 0. || n < 4 || lo.size() != n || hi.size() != n)
+        return s;
+
+    std::vector<double> l(lo.begin(), lo.end()), h(hi.begin(), hi.end()), t(s.begin(), s.end());
+    l.front() = h.front() = t.front();
+    l.back()  = h.back()  = t.back();
+
+    // Forced jumps between i and i + 1: detect all of them on the original windows first, then pin both layers.
+    const double eps = 1e-3;
+    std::vector<char> brk(n, 0);
+    for (size_t i = 0; i + 1 < n; ++i) {
+        const bool down = t[i] > t[i + 1] + eps && t[i] <= l[i] + eps && t[i + 1] >= h[i + 1] - eps;
+        const bool up   = t[i] + eps < t[i + 1] && t[i] >= h[i] - eps && t[i + 1] <= l[i + 1] + eps;
+        brk[i] = (down || up) ? 1 : 0;
+    }
+    for (size_t i = 0; i + 1 < n; ++i)
+        if (brk[i]) {
+            l[i] = h[i] = t[i];
+            l[i + 1] = h[i + 1] = t[i + 1];
+        }
+
+    // Step limits: the steepest step of s nearby, forced jumps excluded (a forced step keeps its own size).
+    const size_t m = n - 1;
+    std::vector<double> step_limit(m);
+    for (size_t i = 0; i < m; ++i) {
+        double lim = std::abs(t[i + 1] - t[i]);
+        if (!brk[i]) {
+            const size_t a = i >= size_t(step_reach) ? i - size_t(step_reach) : 0;
+            const size_t b = std::min(m - 1, i + size_t(step_reach));
+            for (size_t j = a; j <= b; ++j)
+                if (!brk[j])
+                    lim = std::max(lim, std::abs(t[j + 1] - t[j]));
+        }
+        step_limit[i] = lim;
+    }
+
+    const double gamma = 1. / (fillet_layers * fillet_layers * fillet_layers * fillet_layers);
+    const double rho   = 2. * std::sqrt(gamma);
+
+    // A = D2^T D2 (second differences not spanning a forced jump) + (gamma + rho) I + rho D1^T D1.
+    // Symmetric pentadiagonal: a0 = diagonal, a1[i] = A[i][i+1], a2[i] = A[i][i+2].
+    std::vector<double> a0(n, gamma + rho), a1(n, 0.), a2(n, 0.);
+    for (size_t r = 0; r + 2 < n; ++r) {
+        if (brk[r] || brk[r + 1])
+            continue;
+        a0[r] += 1.; a0[r + 1] += 4.; a0[r + 2] += 1.;
+        a1[r] -= 2.; a1[r + 1] -= 2.;
+        a2[r] += 1.;
+    }
+    for (size_t i = 0; i < m; ++i) {
+        a0[i] += rho; a0[i + 1] += rho;
+        a1[i] -= rho;
+    }
+    // LDL^T factorization, L unit lower triangular with bands p[i] = L[i][i-1], q[i] = L[i][i-2].
+    std::vector<double> D(n), p(n, 0.), q(n, 0.);
+    for (size_t i = 0; i < n; ++i) {
+        if (i >= 2) q[i] = a2[i - 2] / D[i - 2];
+        if (i >= 1) p[i] = (a1[i - 1] - (i >= 2 ? q[i] * D[i - 2] * p[i - 1] : 0.)) / D[i - 1];
+        D[i] = a0[i] - (i >= 1 ? p[i] * p[i] * D[i - 1] : 0.) - (i >= 2 ? q[i] * q[i] * D[i - 2] : 0.);
+    }
+    auto solve = [&](std::vector<double> &x) {
+        for (size_t i = 0; i < n; ++i)
+            x[i] -= (i >= 1 ? p[i] * x[i - 1] : 0.) + (i >= 2 ? q[i] * x[i - 2] : 0.);
+        for (size_t i = 0; i < n; ++i)
+            x[i] /= D[i];
+        for (size_t k = n; k-- > 0;)
+            x[k] -= (k + 1 < n ? p[k + 1] * x[k + 1] : 0.) + (k + 2 < n ? q[k + 2] * x[k + 2] : 0.);
+    };
+
+    // ADMM on f with z1 = f (box) and z2 = D1 f (step limits):
+    //   f  = A^-1 (gamma t + rho (z1 - u1) + rho D1^T (z2 - u2))
+    //   z1 = clamp(f + u1, l, h),  z2 = clamp(D1 f + u2, -step_limit, step_limit),  u += residuals.
+    std::vector<double> z1(t), u1(n, 0.), z2(m), u2(m, 0.), f(n), df(m);
+    for (size_t i = 0; i < m; ++i)
+        z2[i] = t[i + 1] - t[i];
+    for (int it = 0; it < max_iterations; ++it) {
+        for (size_t i = 0; i < n; ++i)
+            f[i] = gamma * t[i] + rho * (z1[i] - u1[i]);
+        for (size_t i = 0; i < m; ++i) { // + rho * D1^T (z2 - u2)
+            const double v = rho * (z2[i] - u2[i]);
+            f[i] -= v;
+            f[i + 1] += v;
+        }
+        solve(f);
+        double r = 0., dz = 0.;
+        for (size_t i = 0; i < n; ++i) {
+            const double zn = std::min(h[i], std::max(l[i], f[i] + u1[i]));
+            u1[i] += f[i] - zn;
+            r  = std::max(r, std::abs(f[i] - zn));
+            dz = std::max(dz, std::abs(zn - z1[i]));
+            z1[i] = zn;
+        }
+        for (size_t i = 0; i < m; ++i) {
+            df[i] = f[i + 1] - f[i];
+            const double zn = std::min(step_limit[i], std::max(-step_limit[i], df[i] + u2[i]));
+            u2[i] += df[i] - zn;
+            r  = std::max(r, std::abs(df[i] - zn));
+            dz = std::max(dz, std::abs(zn - z2[i]));
+            z2[i] = zn;
+        }
+        if (r < tolerance && dz * rho < tolerance)
+            break;
+    }
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i)
+        out[i] = float(z1[i]);
+    return out;
+}
+
 // Constraint aware layer time smoothing.
 //
 // layer_times[i]:     time of layer i before smoothing.
@@ -143,7 +273,10 @@ inline std::vector<float> smooth_layer_time_targets_constrained(const std::vecto
         lo[k] = layer_times[i];
         hi[k] = (i < first_layer) ? layer_times[i] : std::max(layer_times[i], std::min(plain[i], max_layer_times[i]));
     }
-    const std::vector<float> s = taut_string(lo, hi, lo.front(), lo.back());
+    std::vector<float> s = taut_string(lo, hi, lo.front(), lo.back());
+    // The taut string is made of straight ramps with sharp corners where a bound forces it to bend.
+    // Round those corners where the windows leave room, over about 3 layers on each side.
+    s = fillet_profile(lo, hi, s, 3.);
     std::vector<float> out(layer_times);
     for (size_t k = 0; k < m; ++k) {
         const size_t i = begin + k;
